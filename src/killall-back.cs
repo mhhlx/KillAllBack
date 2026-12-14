@@ -243,6 +243,7 @@ namespace KillAllBack
             "  --plan-out <路径>      配合 --scan-only：计划 JSON 写到哪里（默认 killer-plan.json）",
             "  --keep-exclude <路径>  配合 --scan-only：白名单命中清单写到哪里（默认 killer-keep-exclude.txt）",
             "  --keep-editor          打开白名单编辑器：查看 / 增删 keep.json 的四组白名单",
+            "  --motion-preview       打开完整动效设置及合成数据预览",
             "  --keep-picker-preview  预览当前会话进程选择器（只读；可配合 --screenshot）",
             "  --no-trim              不修剪本轮仍运行的已认领候选进程的工作集",
             "  --install-shortcut     在桌面创建 killer 快捷方式",
@@ -350,6 +351,7 @@ namespace KillAllBack
             bool showHelp = false;
             bool showVersion = false;
             bool scanOnly = false;
+            bool motionPreview = false;
             bool instantPreview = false;
             bool instantFilm = false;
             string planOutPath = null;
@@ -375,6 +377,7 @@ namespace KillAllBack
                 {
                     screenshotPath = args[++i];
                 }
+                else if (a == "motion-preview") { motionPreview=true; }
                 else if (a == "instant-preview" || a == "instantpreview") { instantPreview = true; }
                 else if (a == "instant-preview-film" || a == "instantfilm")
                 {
@@ -457,6 +460,7 @@ namespace KillAllBack
             {
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
+                if(motionPreview){Motion.Configure(null);return 0;}
                 if(!dryRun&&!silent&&!install&&!checkConfig&&!keepEditor&&!keepPickerPreview&&!showHelp&&!showVersion&&!scanOnly&&!instantPreview&&!instantFilm&&screenshotPath==null)
                     return RunInteractive(delegate{return Main(args);});
             }
@@ -1156,7 +1160,7 @@ namespace KillAllBack
                 do
                 {
                     Application.DoEvents();
-                    if (!page.IsLoading) break;
+                    if (!page.IsLoading && !page.LoadingIcons) break;
                     System.Threading.Thread.Sleep(20);
                 } while (clock.ElapsedMilliseconds < 2000);
                 try
@@ -1198,14 +1202,13 @@ namespace KillAllBack
 
         private static IntPtr OpenVerifiedProcess(ProcInfo candidate, uint access)
         {
-            if (candidate.StartTicks <= 0) { return IntPtr.Zero; }
+            if (candidate.StartTicks <= 0 || string.IsNullOrEmpty(candidate.Path)) { return IntPtr.Zero; }
             IntPtr handle = OpenProcess(access | PROCESS_QUERY_LIMITED_INFORMATION, false, candidate.Pid);
             if (handle == IntPtr.Zero) { return IntPtr.Zero; }
             long created, exited, kernel, user;
             if (GetProcessTimes(handle, out created, out exited, out kernel, out user)
                 && DateTime.FromFileTime(created).Ticks == candidate.StartTicks
-                && (string.IsNullOrEmpty(candidate.Path) || string.Equals(NativeIdentity.Image(handle),
-                    candidate.Path, StringComparison.OrdinalIgnoreCase)))
+                && string.Equals(NativeIdentity.Image(handle), candidate.Path, StringComparison.OrdinalIgnoreCase))
             {
                 return handle;
             }
@@ -1283,6 +1286,32 @@ namespace KillAllBack
         private static List<KeyValuePair<string, string>> scanKeepHits = new List<KeyValuePair<string, string>>();
         private static List<KeyValuePair<string, string>> scanBaseDirHits = new List<KeyValuePair<string, string>>();
 
+        private static readonly HashSet<string> HelperNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "cmd", "conhost", "msedgewebview2"
+        };
+
+        internal static string HelperKeepReason(ProcInfo child, Dictionary<int, int> parents,
+            Dictionary<int, ProcInfo> owners)
+        {
+            if (!HelperNames.Contains(child.Name) || child.StartTicks <= 0) { return null; }
+            var seen = new HashSet<int> { child.Pid };
+            int parentPid;
+            while (parents.TryGetValue(child.Pid, out parentPid) && seen.Add(parentPid))
+            {
+                ProcInfo parent;
+                if (!owners.TryGetValue(parentPid, out parent) || parent.StartTicks <= 0
+                    || parent.StartTicks > child.StartTicks) { break; }
+                if (parent.KeepRuleMatch != null)
+                {
+                    return "来自 " + parent.Name + " (PID " + parentPid + ")，用户规则 " + parent.KeepRuleMatch;
+                }
+                if (!HelperNames.Contains(parent.Name)) { break; }
+                child = parent;
+            }
+            return null;
+        }
+
         private static List<ProcInfo> FindCandidates()
         {
             return WithProcessSnapshot(processes => FindCandidates(processes, GetShellSession(), true, true));
@@ -1303,6 +1332,7 @@ namespace KillAllBack
 
             int scannedForPump = 0;
             Dictionary<int, int> parents = NativeIdentity.Parents();
+            var owners = new Dictionary<int, ProcInfo>();
             foreach (Process p in processes)
             {
                 if (remainingBudget != null && remainingBudget() <= 0) { break; }
@@ -1312,7 +1342,6 @@ namespace KillAllBack
                 {
                     pid = p.Id;
                     if (pid == selfPid || pid <= 4) { continue; }
-                    if (protectedPids.Contains(pid)) { continue; }
                     if (p.SessionId != session) { continue; }
                     if (NativeIdentity.Protected(pid, parents)) { continue; }
                 }
@@ -1320,10 +1349,13 @@ namespace KillAllBack
 
                 string name = "";
                 string path = ReadProcessImage(p, pid);
+                // 缺少映像路径时，无法判断文件或目录保留规则。
+                if (string.IsNullOrEmpty(path)) { continue; }
                 double ws = 0;
                 bool hasWindow = false;
 
                 try { name = p.ProcessName; } catch { }
+                if (string.IsNullOrEmpty(name)) { name = Path.GetFileNameWithoutExtension(path); }
 
                 if (KeepRule.IsInDirectory(path, baseDir))
                 {
@@ -1331,27 +1363,42 @@ namespace KillAllBack
                         name + " (PID " + pid + ")", "baseDir: " + path));
                     continue;
                 }
-                string keepHit = FindMatchedKeepRule(name, path);
-                if (keepHit != null)
+                string systemHit = MatchKeepRule(keepSystem, name, path);
+                if (systemHit != null)
+                {
+                    if (!protectedPids.Contains(pid))
+                        scanKeepHits.Add(new KeyValuePair<string, string>(name + " (PID " + pid + ")", systemHit));
+                    continue;
+                }
+                var info = new ProcInfo { Pid = pid, Name = name, Path = path,
+                    StartTicks = ProcessStartTicks(p), KeepRuleMatch = MatchKeepRule(keepUser, name, path) };
+                // 启动本程序的祖先也可能是其他辅助进程的白名单来源。
+                if (info.KeepRuleMatch != null || HelperNames.Contains(name)) { owners[pid] = info; }
+                if (protectedPids.Contains(pid)) { continue; }
+                if (info.KeepRuleMatch != null)
                 {
                     scanKeepHits.Add(new KeyValuePair<string, string>(
-                        name + " (PID " + pid + ")", keepHit));
+                        name + " (PID " + pid + ")", info.KeepRuleMatch));
                     continue;
                 }
 
                 try { ws = Math.Round(p.WorkingSet64 / 1048576.0, 1); } catch { }
                 try { hasWindow = p.MainWindowHandle != IntPtr.Zero; } catch { }
-                ProcInfo info = new ProcInfo();
-                info.Pid = pid;
-                info.Name = name;
-                info.Path = path;
                 info.WsMb = ws;
                 info.HasWindow = hasWindow;
                 info.Aumid = withAumid && hasWindow ? GetAumid(pid) : null;
-                info.StartTicks = ProcessStartTicks(p);
                 list.Add(info);
             }
 
+            // 快照不保证父进程先出现，收集完整后再判断辅助进程归属。
+            list.RemoveAll(candidate =>
+            {
+                string reason = HelperKeepReason(candidate, parents, owners);
+                if (reason == null) { return false; }
+                scanKeepHits.Add(new KeyValuePair<string, string>(
+                    candidate.Name + " (PID " + candidate.Pid + ")", reason));
+                return true;
+            });
             if (!sort) { return list; }
             return list.OrderByDescending(x => x.WsMb).ToList();
         }
@@ -2580,6 +2627,7 @@ namespace KillAllBack
                 foreach (string cost in killCosts) { sb.AppendLine(cost); }
             }
             sb.AppendLine("keep: system=" + keepSystem.Count + " entries, user=" + keepUser.Count + " entries");
+            sb.AppendLine("keepFile: " + keepPath);
             sb.AppendLine("runId: "+runId);
             sb.AppendLine("protected: " + protectedPids.Count + " ancestor pid(s)"
                 + (forceUnprotected ? " (--force: 保护已关闭)" : ""));
@@ -2825,6 +2873,7 @@ namespace KillAllBack
         // equivalent of prefers-reduced-motion; when off, no intro motion runs.
         internal static bool AnimationsEnabled()
         {
+            if (suppressAnimation || !Motion.Any) return false;
             try
             {
                 int v = 1;
@@ -2863,6 +2912,8 @@ namespace KillAllBack
         // 清理中窗口的实时状态：清理循环往里写，UI 的 fillLive 读。
         private sealed class UiLiveState
         {
+            public FlowScene Scene;
+            public bool Reviewing;
             public bool Preparing,UnknownPhase,Failed;
             public int PlanCount;
             public double PlanTotalMb;
@@ -3033,6 +3084,7 @@ namespace KillAllBack
             DispatchLive(live, delegate
             {
                 live.UnknownPhase=false;
+                if(live.Scene!=null)live.Scene.Record(c.Pid,c.Name,c.WsMb,"退出中",false,false);
                 live.Active = row;
                 live.Rows.Insert(0, row);
                 live.Action = "正在结束 " + c.Name + " #" + c.Pid + "（整树 " + c.WsMb.ToString("0") + " MB）";
@@ -3055,6 +3107,7 @@ namespace KillAllBack
             double settledMb=c.WsMb;
             DispatchLive(live, delegate
             {
+                if(live.Scene!=null)live.Scene.Record(c.Pid,c.Name,c.WsMb,state,kind==0||kind==1,kind==2);
                 ProcRow target = row ?? live.Active;
                 if (target != null)
                 {
@@ -3128,11 +3181,11 @@ namespace KillAllBack
         }
 
         // 阶段切换（停服务 / 复查 / 温和回收）时换动作文案。
-        private static void LivePhase(UiLiveState live,string action)
+        private static void LivePhase(UiLiveState live,string action,bool reviewing=false)
         {
             if(live==null)return;
             var snapshot=new ProgressValue(action,0,0,false);
-            DispatchLive(live,delegate{live.Action=snapshot.Stage;live.UnknownPhase=true;live.Refresh();});
+            DispatchLive(live,delegate{live.Reviewing=reviewing;live.Action=snapshot.Stage;live.UnknownPhase=true;live.Refresh();});
         }
         private static void LivePhaseRamp(UiLiveState live,string action,double startPct,double ceilPct){LivePhase(live,action);}
 
@@ -3151,7 +3204,7 @@ namespace KillAllBack
 
         private static Button PageTab(string name, string label)
         {
-            var button = new Button { Name = name, Text = label, FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand };
+            var button = new GlassButton { Tab = true, Name = name, Text = label, FlatStyle = FlatStyle.Flat, Cursor = Cursors.Hand };
             button.FlatAppearance.BorderSize = 0;
             button.FlatAppearance.MouseOverBackColor = Theme.Bg;
             button.UseVisualStyleBackColor = false;
@@ -3160,7 +3213,8 @@ namespace KillAllBack
 
         private static void SetPageTabState(Button button, bool selected)
         {
-            button.BackColor = selected ? Theme.Bg : Theme.Surface;
+            ((GlassButton)button).Selected = selected;
+            button.BackColor = Theme.Surface;
             button.ForeColor = selected ? Theme.Primary : Theme.Text2;
             button.AccessibleDescription = selected ? "当前页面" : "切换页面";
         }
@@ -3238,7 +3292,7 @@ namespace KillAllBack
             f.ClientSize = new Size(winW, winH);
             f.StartPosition = FormStartPosition.CenterScreen;
 
-            Panel pages = new Panel { Dock = DockStyle.Fill };
+            Panel pages = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Bg };
             Panel resultPage = new Panel { Name = "CleanupResultPage", Dock = DockStyle.Fill };
             Panel body = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Bg };
             resultPage.Controls.Add(body);
@@ -3250,6 +3304,10 @@ namespace KillAllBack
             Button keepTab = PageTab("KeepPageTab", "白名单");
             navigation.Controls.Add(resultTab);
             navigation.Controls.Add(keepTab);
+            Button motionTab = PageTab("MotionSettings", "动效设置");
+            SetPageTabState(motionTab, false);
+            motionTab.AccessibleDescription = "自定义动画强度";
+            navigation.Controls.Add(motionTab);
             Label separator = new Label { Dock = DockStyle.Bottom, Height = 1, BackColor = Theme.Line };
             navigation.Controls.Add(separator);
             f.Controls.Add(navigation);
@@ -3275,6 +3333,7 @@ namespace KillAllBack
                     keepPage.SetScale(((DpiAwareForm)f).UiScale);
                     keepPage.RefreshPage();
                 }
+                Motion.Reveal(whitelist ? (Control)keepPage : resultPage, Fx.Tab);
             };
 
             keepTab.Click += delegate { if (keepPage == null || !keepPage.Visible) selectPage(true); };
@@ -3398,22 +3457,30 @@ namespace KillAllBack
                 if(layoutBusy)return;layoutBusy=true;body.SuspendLayout();
                 try {
                 sc=((DpiAwareForm)f).UiScale;
-                navigation.Height = S(46);
-                resultTab.SetBounds(S(16), S(6), S(102), S(32));
-                keepTab.SetBounds(S(122), S(6), S(90), S(32));
-                int viewportWidth=Math.Max(1,body.Width-SystemInformation.VerticalScrollBarWidth);
+                navigation.Height = S(50);
+                resultTab.SetBounds(S(22), S(9), S(102), S(32));
+                keepTab.SetBounds(S(128), S(9), S(90), S(32));
+                motionTab.SetBounds(navigation.ClientSize.Width-S(122),S(9),S(102),S(32));
+                int viewportWidth=Math.Max(1,body.ClientSize.Width);
                 float dw=viewportWidth/sc;
                 narrow=dw<900;compact=dw<760;micro=dw<=420;tiny=dw<560;
-                table.Narrow=narrow;table.Micro=tiny;list.ShowPath=dw>=820;list.RowHeight=36;list.UiScale=sc;
-                int pad=S(tiny?16:24),gap=S(16),w=Math.Max(S(200),viewportWidth-2*pad);
+                table.Narrow=narrow;table.Micro=tiny;list.ShowPath=dw>=1100;list.RowHeight=46;list.UiScale=sc;
+                int pad=S(dw<800?17:25),gap=S(16),w=Math.Max(S(200),viewportWidth-2*pad);
                 bool shortWindow=f.ClientSize.Height/sc<540;
-                int y=pad+body.AutoScrollPosition.Y;
+                int y=S(tiny?12:16)+body.AutoScrollPosition.Y;
                 lTitle.Visible=!shortWindow;
                 lTitle.Bounds=new Rectangle(pad,y,w-(micro?0:S(150)),S(32));
-                chip.Bounds=new Rectangle(viewportWidth-pad-S(140),y+S(2),S(140),S(28));chip.Visible=!micro;
-                if(!shortWindow)y+=S(38);lStatus.Bounds=new Rectangle(pad,y,w,S(22));y+=S(shortWindow?26:36);
-                hero.Bounds=new Rectangle(pad,y,w,S(shortWindow?(hero.Live?104:88):(hero.Live?174:148)));y=hero.Bottom+S(10);
-                details.Enabled=detailsReady;details.Text=detailsExpanded?"收起内存与网络详情":"展开内存与网络详情";
+                chip.Bounds=new Rectangle(viewportWidth-pad-S(140),y+S(2),S(140),S(28));chip.Visible=!micro && !shortWindow;
+                if(!shortWindow)y+=S(33);
+                int summaryHeight = tiny && !shortWindow ? 40 : 22;
+                lStatus.Bounds=new Rectangle(pad,y,w,S(summaryHeight));
+                y+=S(summaryHeight + (shortWindow ? 4 : 12));
+                int summaryCardHeight = shortWindow ? 124 : Math.Max(171, Math.Min(208, (int)(f.ClientSize.Height / sc * .243F)));
+                if (w < S(480)) summaryCardHeight = 157;
+                else if (compact && !shortWindow) summaryCardHeight = 171;
+                hero.Bounds=new Rectangle(pad,y,w,S(summaryCardHeight + (hero.Live ? 20 : 0)));
+                y=hero.Bottom+S(4);
+                details.Enabled=detailsReady;details.Expanded=detailsExpanded;details.Text=detailsExpanded?"收起内存与网络详情":"展开内存与网络详情";
                 if (detailsReady && !detailsExpanded)
                 {
                     if (repairingNetwork) details.Text += " · 修复中";
@@ -3423,7 +3490,9 @@ namespace KillAllBack
                     else if (shownNetwork.State == NetworkCheckState.Completed &&
                         !(dryRun ? shownNetwork.OnlineBefore : shownNetwork.OnlineAfter)) details.Text += " · 连接异常";
                 }
-                details.Bounds=new Rectangle(pad,y,w,S(shortWindow?26:32));y+=S(shortWindow?32:44);
+                int detailsWidth = Math.Min(w, S(290));
+                details.Bounds=new Rectangle(pad+(w-detailsWidth)/2,y,detailsWidth,S(shortWindow?26:32));
+                y+=S(shortWindow?30:38);
                 table.Visible=detailsReady&&detailsExpanded;
                 statusCard.Visible=(detailsReady&&detailsExpanded)||!string.IsNullOrEmpty(lToast.Text);
                 if(statusCard.Visible)
@@ -3440,7 +3509,9 @@ namespace KillAllBack
                 }
                 else btnRepair.Visible = false;
                 if(table.Visible){table.Bounds=new Rectangle(pad,y,w,S(tiny?422:280));y=table.Bottom+gap;}
-                footer.Height=S(compact?(shortWindow?80:112):72);int fw=footer.ClientSize.Width,p=S(tiny?16:24),inner=fw-2*p;
+                footer.Height=S(compact?(shortWindow?80:112):72);
+                resultPage.PerformLayout();
+                int fw=footer.ClientSize.Width,p=S(dw<800?17:25),inner=fw-2*p;
                 if(compact)
                 {
                     int first=btnKeep.Visible?(inner-S(8))/2:inner;
@@ -3470,6 +3541,7 @@ namespace KillAllBack
             {
                 detailsExpanded = !detailsExpanded;
                 layout();
+                if (detailsExpanded) { Motion.Reveal(table,Fx.Details); Motion.Reveal(statusCard,Fx.Details); }
                 if (detailsExpanded && canRepairNetwork()) body.ScrollControlIntoView(statusCard);
             };
             ((DpiAwareForm)f).UiDpiChanged += delegate
@@ -3487,6 +3559,7 @@ namespace KillAllBack
                 lToast.Text = msg.Replace("\r\n", "  ").Replace("\n", "  ");
                 lToast.ForeColor = color;
                 layout();
+                if(lToast.Text.Length>0) Motion.Reveal(lToast,Fx.Notice);
             };
             Action<NetworkReport> updateNetwork = delegate(NetworkReport report)
             {
@@ -3501,7 +3574,7 @@ namespace KillAllBack
                     : repairingNetwork ? "正在修复网络" : NetworkStatus(dryRun, report);
                 chip.AccessibleName = chip.LabelText;
                 chip.Invalidate();
-                layout();
+                if(live==null || live.Scene==null)layout();
             };
 
             string lastKeepRule = null;
@@ -3607,7 +3680,7 @@ namespace KillAllBack
                         + (selfExited.Count > 0 ? " · " + selfExited.Count + " 个已自行退出" : "")
                         + (sharedCount > 0 ? " · " + sharedCount + " 个由其他实例处理" : "")
                         + (live != null && live.Degraded && skipped == 0 ? " · 达到清理时间预算" : ""));
-                lStatus.ForeColor = resultHasAttention ? Theme.DangerInk : Theme.Muted;
+                lStatus.ForeColor = Theme.Text2;
 
                 // 明细表 / 网络卡片回到结果态
                 detailsReady = true;
@@ -3697,21 +3770,22 @@ namespace KillAllBack
                 MemorySnapshot latestMemory = memAfterNow ?? memBefore;
                 double physicalDelta = comparable ? memAfterNow.UsedMB - memBefore.UsedMB : 0;
                 hero.Live = false;
+                hero.Attention = resultHasAttention || dryRun;
                 hero.Preparing = false;
                 hero.Progress.Finish();
                 hero.Progress.Visible = false;
-                hero.UsagePct = latestMemory == null ? 0 : latestMemory.LoadPercent;
+                hero.UsagePct = latestMemory == null ? (double?)null : latestMemory.LoadPercent;
                 hero.FreedLabel = dryRun ? "计划进程工作集" : "物理内存已用变化";
                 hero.HeroText = dryRun ? (plan.Sum(p => p.WsMb) / 1024.0).ToString("0.00")
                     : comparable ? FmtDeltaValue(physicalDelta) : "—";
                 hero.HeroUnit = dryRun || comparable ? "GB" : "";
                 hero.SummaryText = comparable
-                    ? "物理内存已用 " + (memBefore.UsedMB / 1024.0).ToString("0.00") + " → " + FmtGB(memAfterNow.UsedMB)
+                    ? "已用 " + (memBefore.UsedMB / 1024.0).ToString("0.00") + " → " + FmtGB(memAfterNow.UsedMB)
                     : latestMemory == null ? "暂无物理内存采样" : "当前物理内存已用 " + FmtGB(latestMemory.UsedMB);
-                if (latestMemory != null) hero.SummaryText += " · 可用 " + FmtGB(latestMemory.AvailMB);
+                hero.AvailableText = latestMemory == null ? "" : "可用 " + FmtGB(latestMemory.AvailMB);
                 hero.CaptionText = dryRun ? "工作集包含共享内存" : "采样差包含同期其他系统活动";
                 hero.LiveStats = "";
-                hero.NoteText = hero.SummaryText + "\r\n" + hero.CaptionText
+                hero.NoteText = hero.SummaryText + (latestMemory == null ? "" : " · " + hero.AvailableText) + "\r\n" + hero.CaptionText
                     + (dryRun ? "" : "\r\n已结束进程工作集累计 " + FmtGB(freedNow))
                     + (!dryRun && trimFreedNow > 0
                         ? "\r\n温和回收 " + trimCountNow + " 个未结束的候选进程 · 工作集下降 " + FmtGB(trimFreedNow) : "");
@@ -3759,6 +3833,7 @@ namespace KillAllBack
                         pr.Name = p.Name;
                         pr.IconPath = p.Path ?? "";
                         pr.CanKeepNextTime = !string.IsNullOrEmpty(p.Path);
+                        pr.Folder = pr.CanKeepNextTime ? KeepPage.ParentFolder(p.Path) : "";
                         pr.Memory = p.WsMb.ToString("0.0");
                         pr.Path = (pr.CanKeepNextTime ? p.Path : "路径不可读") +
                             (string.IsNullOrEmpty(p.Note) ? "" : " · " + p.Note);
@@ -3817,7 +3892,7 @@ namespace KillAllBack
                 btnReopen.Enabled = (!dryRun && (killed.Count > 0 || services.Stopped.Count > 0)) || previewAutoReopen;
                 btnKeep.Visible = dryRun && plan.Count > 0;
                 btnClose.Text = "关闭";
-                navigation.Visible = true;
+                navigation.Visible = live==null || live.Scene==null;
                 if (previewAutoReopen)
                 {
                     btnReopen.Busy = true;
@@ -3825,7 +3900,7 @@ namespace KillAllBack
                     lToast.ForeColor = Theme.Muted;
                 }
                 updateNetwork(netNow);
-                if(resultTransition!=null&&f.Visible)resultTransition();
+                if(resultTransition!=null && f.Visible && (live==null || live.Scene==null))resultTransition();
             };
 
             // ---------- 清理中态填充（每结束一个进程刷一次） ----------
@@ -3871,10 +3946,29 @@ namespace KillAllBack
                 live.RingTarget = 100.0 * done / total;
 
                 hero.Live = true;
+                hero.Attention = live.Failed;
+                hero.Reviewing = live.Reviewing;
+                hero.SetSettled(live.Killed+live.SelfExited);
                 hero.Preparing=live.Preparing;hero.Indeterminate=live.Preparing||live.UnknownPhase;
                 details.Enabled=!live.Preparing&&!live.Failed;
-                hero.Progress.Visible=true;hero.Progress.SetTarget(live.ActionPctTarget,hero.Indeterminate,!AnimationsEnabled()||suppressAnimation,live.Failed);
-                hero.UsagePct = snap!=null?snap.LoadPercent:memBefore!=null?memBefore.LoadPercent:0;
+                if(live.Scene==null || live.Failed)
+                {
+                    hero.Progress.Visible=true;
+                    hero.Progress.SetTarget(live.ActionPctTarget,hero.Indeterminate,!Motion.Enabled(Fx.Progress),live.Failed);
+                }
+                hero.UsagePct = snap != null ? snap.LoadPercent : memBefore != null ? memBefore.LoadPercent : (double?)null;
+                if(live.Scene!=null)
+                {
+                    var scene=live.Scene;
+                    scene.Detail=live.Action;
+                    scene.Usage=live.Preparing?null:hero.UsagePct;
+                    scene.Reviewing=live.Reviewing;
+                    scene.Before=live.Preparing?"正在读取内存…":snap==null && memBefore!=null?
+                        "已用 "+FmtGB(memBefore.UsedMB)+" · 可用 "+FmtGB(memBefore.AvailMB):live.MemStats;
+                    if(!live.Failed)return;
+                    scene.Attention=true;
+                    scene.Complete();
+                }
                 hero.AvailText = live.AvailText;
                 hero.FreedLabel = live.Preparing?"正在准备清理":"进程工作集累计";
                 hero.HeroText = live.Preparing?"—":(live.KilledMb / 1024.0).ToString("0.00");
@@ -3889,8 +3983,8 @@ namespace KillAllBack
 
                 list.Title = live.Preparing?"正在准备":live.Failed?"运行未完成":"进程活动";
                 list.Subtitle = live.PlanCount > 0
-                    ? ("(计划 " + live.PlanCount + " 个 · 整树 " + FmtGB(live.PlanTotalMb) + " · 每结束一个立即上屏，无需等待)")
-                    : "(正在生成计划…)";
+                    ? ("计划 " + live.PlanCount + " 个进程 · 工作集 " + FmtGB(live.PlanTotalMb))
+                    : "正在生成计划…";
                 list.Selectable = false;
                 if (rebuildRows)
                 {
@@ -4017,25 +4111,41 @@ namespace KillAllBack
                 }
             };
 
-            // Content transition: absolute time, 180ms, interruptible on resize.
-            Control[] sections={hero,table,statusCard,list};
-            int[] finalTops=new int[sections.Length];
-            Timer intro=new Timer();intro.Interval=15;
-            Stopwatch introClock=new Stopwatch();
-            bool introActive=false;
-            intro.Tick+=delegate{
-                double t=MotionCurve.Ease(introClock.Elapsed.TotalMilliseconds/180.0);
-                for(int i=0;i<sections.Length;i++)sections[i].Top=finalTops[i]+S((float)(6*(1-t)));
-                if(t>=1){intro.Stop();introActive=false;layout();}
+            // 仅在摘要可见且窗口处于前台时推进波纹，恢复时衔接上次相位。
+            Timer glassTimer = new Timer { Interval = 15 };
+            Stopwatch glassClock = new Stopwatch();
+            Action updateMotion = delegate {
+                bool active = (live==null || live.Scene==null) && resultPage.Visible && Form.ActiveForm == f && f.WindowState != FormWindowState.Minimized
+                    && AnimationsEnabled();
+                hero.MotionActive = active;
+                if (active == glassTimer.Enabled) return;
+                if (active) glassClock.Start();
+                else glassClock.Stop();
+                glassTimer.Enabled = active;
             };
-            Action transition=delegate{
-                intro.Stop();layout();
-                for(int i=0;i<sections.Length;i++)finalTops[i]=sections[i].Top;
-                if(AnimationsEnabled()&&!suppressAnimation){introActive=true;introClock.Restart();intro.Start();}
+            motionTab.Click += delegate {
+                Motion.Configure(f);
+                updateMotion();
+                hero.Invalidate();
             };
-            resultTransition=transition;
-            f.Shown+=delegate{transition();if(autoReopen&&btnReopen.Enabled&&!previewAutoReopen)doReopen();};
-            f.Resize+=delegate{if(introActive){intro.Stop();introActive=false;layout();}};
+            glassTimer.Tick += delegate {
+                hero.AdvanceGlass(glassClock.Elapsed.TotalMilliseconds);
+                if (hero.AtRest) { glassTimer.Stop(); glassClock.Stop(); }
+                hero.Invalidate();
+            };
+            f.Activated += delegate { updateMotion(); };
+            f.Deactivate += delegate { glassTimer.Stop(); glassClock.Stop(); hero.MotionActive = false; };
+            f.Resize += delegate { updateMotion(); };
+            resultPage.VisibleChanged += delegate { updateMotion(); };
+            resultTransition = delegate {
+                layout();
+                updateMotion();
+                hero.BeginReveal();
+            };
+            f.Shown += delegate {
+                resultTransition();
+                if (autoReopen && btnReopen.Enabled && !previewAutoReopen) doReopen();
+            };
             Timer sampleTimer=new Timer();sampleTimer.Interval=250;
             sampleTimer.Tick+=delegate{
                 if(live==null||!hero.Live||live.Failed){sampleTimer.Stop();return;}
@@ -4044,14 +4154,46 @@ namespace KillAllBack
             };
             if(live!=null)sampleTimer.Start();
             hero.Progress.Sample+=delegate(double value){if(live!=null){live.ActionPctShown=value;live.RingShown=value;if(live.FilmSample!=null)live.FilmSample(value);}};
-            f.FormClosed+=delegate{intro.Dispose();sampleTimer.Dispose();hero.Progress.Finish();if(live!=null&&live.Sampler!=null)live.Sampler.Stop();};
+            f.FormClosed+=delegate{glassTimer.Dispose();sampleTimer.Dispose();hero.Progress.Finish();if(live!=null&&live.Sampler!=null)live.Sampler.Stop();};
 
             UiShell shell = new UiShell();
-            shell.Rebind=delegate(List<ProcInfo> k,List<ProcInfo> bad,List<ProcInfo> exited,List<ProcInfo> planned,ServiceReport sr,NetworkReport nr,MemorySnapshot before){killed=k;failed=bad;selfExited=exited;plan=planned;services=sr;net=nr;memBefore=before;};
+            shell.Rebind=delegate(List<ProcInfo> k,List<ProcInfo> bad,List<ProcInfo> exited,List<ProcInfo> planned,
+                ServiceReport sr,NetworkReport nr,MemorySnapshot before)
+            {
+                killed=k; failed=bad; selfExited=exited; plan=planned; services=sr; net=nr; memBefore=before;
+                var scene=live.Scene;
+                if(scene==null)return;
+                scene.PlanReady=true;
+                scene.Targets=plan.Count;
+                scene.Kept=scanKeepHits.Count;
+                int keptRows=Math.Min(2,scene.Kept);
+                for(int i=0;i<keptRows;i++)
+                {
+                    string hit=scanKeepHits[i].Key;
+                    int cut=hit.LastIndexOf(" (PID ",StringComparison.Ordinal);
+                    scene.Rows[5-i]=new FlowScene.Lane { Name=hit.Substring(0,cut), Pid=hit.Substring(cut+2).TrimEnd(')'),
+                        Kept=true, State="已保留", Memory="—" };
+                }
+                foreach(var item in plan.Take(6-keptRows))
+                    scene.Record(item.Pid,item.Name,item.WsMb,"待结束",false,false);
+            };
             shell.Form = f;
             shell.List = list;
             shell.Hero = hero;
-            shell.FillResult = fillResult;
+            shell.FillResult = delegate {
+                fillResult();
+                if(live!=null && live.Scene!=null)
+                {
+                    var scene=live.Scene;
+                    scene.After=hero.HeroText;
+                    scene.Usage=hero.UsagePct;
+                    scene.Total=hero.SummaryText;
+                    scene.Available=hero.AvailableText;
+                    scene.Attention=resultHasAttention || live.Failed || live.Degraded;
+                    scene.Done=killed.Count+selfExited.Count;
+                    scene.Complete();
+                }
+            };
             shell.UpdateNetwork = report => { if (live == null || !live.Failed) updateNetwork(report); };
             shell.LayoutUi = layout;
             if (live == null)
@@ -4061,6 +4203,26 @@ namespace KillAllBack
             else
             {
                 live.Form = f;
+                if(Motion.ShowFlow && AnimationsEnabled())
+                {
+                    // 提前编译结果页回调，避免首次切换时阻塞动画。
+                    System.Runtime.CompilerServices.RuntimeHelpers.PrepareDelegate(fillResult);
+                    System.Runtime.CompilerServices.RuntimeHelpers.PrepareDelegate(shell.FillResult);
+                    var scene=new FlowScene(false){Dock=DockStyle.None,Bounds=f.ClientRectangle,
+                        Anchor=AnchorStyles.Left|AnchorStyles.Top|AnchorStyles.Right|AnchorStyles.Bottom};
+                    live.Scene=scene;
+                    pages.Visible=false;
+                    scene.Finished+=delegate{
+                        live.Scene=null;
+                        pages.Visible=navigation.Visible=true;
+                        scene.Dispose();
+                        if(!hero.Live)resultTransition();
+                        else layout();
+                    };
+                    f.Controls.Add(scene);
+                    scene.BringToFront();
+                    f.Shown+=delegate {scene.Play(0);};
+                }
                 live.Refresh = delegate { fillLive(true); };
                 live.RefreshSummary = delegate { fillLive(false); };
                 live.AddRow = delegate(ProcRow row)

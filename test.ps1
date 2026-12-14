@@ -16,7 +16,8 @@ try {
         '/nologo', '/target:exe', '/codepage:65001',
         '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Web.Extensions.dll',
         '/r:System.Management.dll', '/r:System.Runtime.Serialization.dll', '/r:Accessibility.dll',
-        'src\killall-back.cs', 'src\ui.cs', 'src\runtime.cs', 'src\keep-rules.cs', 'src\whitelist-ui.cs', 'src\cleanup.cs'
+        '/resource:assets\flow-bootlogo.png,flow-bootlogo.png', '/resource:assets\flow-corona.png,flow-corona.png', '/resource:assets\flow-drift.png,flow-drift.png', '/resource:assets\flow-orbit-art.png,flow-orbit-art.png', '/resource:assets\flow-water.png,flow-water.png',
+        'src\killall-back.cs', 'src\ui.cs', 'src\motion.cs', 'src\flow.cs', 'src\runtime.cs', 'src\keep-rules.cs', 'src\whitelist-ui.cs', 'src\cleanup.cs'
     )
     & $csc /main:KillerKeepTest.Program "/out:$testExe" @common tests\KeepTests.cs
     if ($LASTEXITCODE -ne 0) { throw "Test compilation failed ($LASTEXITCODE)" }

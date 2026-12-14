@@ -32,7 +32,7 @@ namespace KillAllBack
         private readonly Func<KeepPageConfig> read;
         private readonly Func<string, string, bool, bool> change;
         private readonly Dictionary<string, Bitmap> icons = new Dictionary<string, Bitmap>(StringComparer.OrdinalIgnoreCase);
-        private readonly Bitmap genericIcon = SystemIcons.Application.ToBitmap();
+        private readonly AppGlyphs glyphs = new AppGlyphs();
         private readonly ToolTip tips = new ToolTip();
         private readonly Label title = LabelFor("白名单", 17, FontStyle.Bold);
         private readonly Button backButton = ButtonFor("返回结果", "KeepBack", false);
@@ -86,11 +86,20 @@ namespace KillAllBack
             TabStop = false;
 
             SuspendLayout();
-            searchField = new RoundedField(search) { Radius = 6 };
+            searchField = new RoundedField(search) { Radius = 10, Search = true };
             Controls.AddRange(new Control[] { backButton, title, processTab, rulesTab, searchField, refresh,
                 group, processes, rules, empty, detail, notice, undo });
             backButton.Visible = hasBack;
             detail.BackColor = Theme.Surface;
+            copy.BackColor = detailTitle.BackColor = context.BackColor = Color.Transparent;
+            detail.Paint += delegate(object sender, PaintEventArgs e)
+            {
+                int top = detail.AutoScrollPosition.Y;
+                e.Graphics.DrawImage(Theme.Frost.Value, 0, top, detail.ClientSize.Width, S(54));
+                using (var edge = new Pen(Theme.Line))
+                    e.Graphics.DrawRectangle(edge, 0, 0, detail.ClientSize.Width - 1, detail.ClientSize.Height - 1);
+            };
+            detail.SizeChanged += delegate { detail.Invalidate(); };
             detail.AutoScroll = true;
             detail.Controls.AddRange(new Control[] { detailTitle, context, location, copy, matches, scope, entry, apply, remove });
             TabOrder(backButton, processTab, rulesTab, searchField, refresh, group, processes, rules, detail, undo);
@@ -99,7 +108,9 @@ namespace KillAllBack
             search.AccessibleDescription = "输入应用名称或可执行文件路径中的文字";
             AppleUi.Cue(search, "搜索名称或路径");
             location.AccessibleName = "可执行文件路径或规则";
-            location.BackColor = Theme.Bg;
+            location.BackColor = Theme.Surface;
+            location.ForeColor = Theme.Text2;
+            matches.ForeColor = Theme.Muted;
             location.WordWrap = true;
             matches.BackColor = Theme.Surface;
             matches.AccessibleName = "已命中的保留规则";
@@ -163,7 +174,7 @@ namespace KillAllBack
         private void ConfigureTables()
         {
             processes.Columns.Add(new DataGridViewImageColumn { Name = "Icon", HeaderText = "",
-                Image = genericIcon, ImageLayout = DataGridViewImageCellLayout.Zoom, SortMode = DataGridViewColumnSortMode.NotSortable });
+                Image = glyphs.For(""), ImageLayout = DataGridViewImageCellLayout.Zoom, SortMode = DataGridViewColumnSortMode.NotSortable });
             processes.Columns.Add(TextColumn("Application", "应用 / 进程", true));
             processes.Columns.Add(TextColumn("State", "保留状态", false));
             processes.Columns.Add(new DataGridViewLinkColumn { Name = "KeepAction", HeaderText = "操作",
@@ -179,6 +190,8 @@ namespace KillAllBack
         }
 
         internal bool IsLoading { get { return loading; } }
+        internal bool LoadingIcons { get { return pendingIcons > 0; } }
+        private int pendingIcons;
 
         internal void RefreshPage()
         {
@@ -251,6 +264,7 @@ namespace KillAllBack
                 paths.Add(row.Path);
             }
             if (paths.Count == 0) return;
+            pendingIcons += paths.Count;
 
             Task.Run(delegate
             {
@@ -268,6 +282,7 @@ namespace KillAllBack
 
         private void ApplyIcons(List<string> paths, Bitmap[] images)
         {
+            pendingIcons -= images.Length;
             for (int i = 0; i < images.Length; i++) icons[paths[i]] = images[i];
             foreach (DataGridViewRow item in processes.Rows)
             {
@@ -362,7 +377,7 @@ namespace KillAllBack
                     string folder = string.IsNullOrEmpty(row.Path) ? "" : ParentFolder(row.Path);
                     label += Environment.NewLine + (folder.Length > 0 ? folder : "路径不可读");
                 }
-                int index = processes.Rows.Add(image ?? genericIcon, label, state, action);
+                int index = processes.Rows.Add(image ?? glyphs.For(row.Name), label, state, action);
                 DataGridViewRow item = processes.Rows[index];
                 item.Tag = row;
                 if (sameName)
@@ -371,7 +386,7 @@ namespace KillAllBack
                     item.Height = S(48);
                 }
                 item.Cells[1].ToolTipText = string.IsNullOrEmpty(row.Path) ? "路径不可读" : row.Path;
-                item.Cells[2].Style.ForeColor = kept ? Theme.OkText : Theme.Muted;
+                item.Cells[2].Style.ForeColor = systemRule != null ? Theme.Text2 : kept ? Theme.OkText : Theme.Muted;
                 item.Cells[2].Style.SelectionForeColor = item.Cells[2].Style.ForeColor;
                 if (previous != null && string.Equals(row.Name, previous.Name, StringComparison.OrdinalIgnoreCase)
                     && string.Equals(row.Path, previous.Path, StringComparison.OrdinalIgnoreCase)) selected = index;
@@ -475,7 +490,7 @@ namespace KillAllBack
             LayoutPage();
         }
 
-        private static string ParentFolder(string path)
+        internal static string ParentFolder(string path)
         {
             int separator = path.LastIndexOfAny(new[] { '\\', '/' });
             return separator < 0 ? "" : path.Substring(0, separator == 2 ? 3 : separator);
@@ -655,8 +670,8 @@ namespace KillAllBack
             int inset = S(ClientSize.Width / scale < 520 ? 12 : 22);
             int width = Math.Max(1, ClientSize.Width - inset * 2);
             int right = inset + width;
-            int gap = S(8);
-            int buttonHeight = S(29);
+            int gap = S(12);
+            int buttonHeight = S(31);
             int backWidth = S(90);
             bool compact = ClientSize.Height < S(440);
             int titleSpace = hasBack ? backWidth + gap : 0;
@@ -667,7 +682,7 @@ namespace KillAllBack
             int tabY = S(compact ? hasBack ? 37 : 8 : 53);
             processTab.SetBounds(inset, tabY, S(115), buttonHeight);
             rulesTab.SetBounds(inset + S(121), tabY, S(102), buttonHeight);
-            int fieldY = tabY + S(compact ? 33 : 38);
+            int fieldY = tabY + S(compact ? 35 : 41);
             int refreshWidth = S(70);
             searchField.UiScale = scale;
             searchField.SetBounds(inset, fieldY, Math.Max(1, width - refreshWidth - gap), buttonHeight);
@@ -675,12 +690,12 @@ namespace KillAllBack
             refresh.SetBounds(right - refreshWidth, fieldY, refreshWidth, buttonHeight);
             group.SetBounds(inset, fieldY, Math.Min(width, S(228)), buttonHeight);
 
-            int top = fieldY + S(compact ? 32 : 36);
+            int top = fieldY + S(compact ? 35 : 42);
             int footer = Math.Max(top + S(24), ClientSize.Height - S(34));
             bool wide = width >= S(700);
             int detailHeight = S(showRules ? scope.Visible ? 142 : entry.Visible ? 110 : 98
                 : entry.Visible ? 176 : location.Visible ? 144 : 119);
-            if (location.Visible) detailHeight += S(20);
+            detailHeight += S(location.Visible ? 51 : 22);
             int detailWidth = wide ? Math.Min(S(360), Math.Max(S(280), width * 39 / 100)) : width;
             int listWidth = wide ? width - detailWidth - gap : width;
             int detailTop = wide ? top : Math.Max(top + S(68), footer - detailHeight - gap);
@@ -704,18 +719,18 @@ namespace KillAllBack
 
         private void LayoutDetails(int contentHeight)
         {
-            int margin = S(10);
+            int margin = S(14);
             int scrollGutter = detail.ClientSize.Height < contentHeight ? S(17) : 0;
             int width = Math.Max(1, detail.ClientSize.Width - margin * 2 - scrollGutter);
             int right = margin + width;
             int copyWidth = S(74);
             int height = S(28);
             int scrollY = detail.AutoScrollPosition.Y;
-            int y = scrollY + S(5);
+            int y = scrollY + S(9);
             detailTitle.SetBounds(margin, y, Math.Max(1, width - (copy.Visible ? copyWidth + S(6) : 0)), S(23));
             copy.SetBounds(right - copyWidth, y, copyWidth, S(24));
             context.SetBounds(margin, y + S(20), width, S(17));
-            y += S(38);
+            y += S(55);
             int locationHeight = S(42);
             location.SetBounds(margin, y, width, locationHeight);
             if (location.Visible)
@@ -723,7 +738,7 @@ namespace KillAllBack
                 int measured = TextRenderer.MeasureText(location.Text, location.Font, new Size(width, int.MaxValue),
                     TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl | TextFormatFlags.NoPadding).Height;
                 location.ScrollBars = measured > locationHeight ? ScrollBars.Vertical : ScrollBars.None;
-                y += S(45);
+                y += S(53);
             }
 
             if (!showRules)
@@ -762,8 +777,8 @@ namespace KillAllBack
 
         private void UpdateGridSizing()
         {
-            int rowHeight = S(34);
-            int headHeight = S(28);
+            int rowHeight = S(37);
+            int headHeight = S(32);
             foreach (DataGridView grid in new DataGridView[] { processes, rules })
             {
                 if (grid.ColumnHeadersHeight != headHeight) grid.ColumnHeadersHeight = headHeight;
@@ -788,7 +803,7 @@ namespace KillAllBack
 
         private static Button ButtonFor(string text, string name, bool primary)
         {
-            var button = new Button { Text = text, Name = name, FlatStyle = FlatStyle.Flat,
+            var button = new GlassButton { Text = text, Cursor = Cursors.Hand, Name = name, FlatStyle = FlatStyle.Flat,
                 UseVisualStyleBackColor = false, Font = Theme.GetFont(9F, FontStyle.Regular, false) };
             StyleButton(button, primary);
             return button;
@@ -804,7 +819,9 @@ namespace KillAllBack
 
         private static void StyleTab(Button button, bool active)
         {
-            button.BackColor = active ? Theme.Blend(Theme.Surface, Theme.Primary, 0.10) : Theme.Bg;
+            var tab = (GlassButton)button;
+            tab.Tab = true;
+            tab.Selected = active;
             button.ForeColor = active ? Theme.Primary : Theme.Text2;
             button.FlatAppearance.BorderSize = 0;
             button.FlatAppearance.MouseOverBackColor = Theme.Track;
@@ -820,8 +837,17 @@ namespace KillAllBack
 
         private static ComboBox Choice(string name, string label, params object[] choices)
         {
-            var choice = new ComboBox { Name = name, AccessibleName = label, DropDownStyle = ComboBoxStyle.DropDownList,
+            var choice = new AppleComboBox { BackColor = Theme.Bg, ForeColor = Theme.Text2, Name = name, AccessibleName = label, DropDownStyle = ComboBoxStyle.DropDownList,
                 FlatStyle = FlatStyle.Flat, Font = Theme.GetFont(9.5F, FontStyle.Regular, false) };
+            choice.DrawMode = DrawMode.OwnerDrawFixed;
+            choice.DrawItem += delegate(object sender, DrawItemEventArgs e) {
+                if (e.Index < 0) return;
+                bool highlight = (e.State & DrawItemState.Selected) != 0;
+                Color background = highlight ? Theme.Track : Theme.Bg;
+                using (var fill = new SolidBrush(background)) e.Graphics.FillRectangle(fill, e.Bounds);
+                TextRenderer.DrawText(e.Graphics, choice.Items[e.Index].ToString(), choice.Font, e.Bounds,
+                    Theme.Text, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis);
+            };
             choice.Items.AddRange(choices);
             return choice;
         }
@@ -843,7 +869,7 @@ namespace KillAllBack
             base.Dispose(disposing);
             if (!disposing) return;
             tips.Dispose();
-            genericIcon.Dispose();
+            glyphs.Dispose();
             foreach (Bitmap image in icons.Values) if (image != null) image.Dispose();
             icons.Clear();
         }
@@ -864,10 +890,10 @@ namespace KillAllBack
                 ScrollBars = ScrollBars.Vertical;
                 BackgroundColor = Theme.Surface;
                 BorderStyle = BorderStyle.None;
-                GridColor = Theme.Line;
+                GridColor = Theme.RowLine;
                 StandardTab = true;
                 CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
-                ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.Single;
+                ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
                 ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
                 DoubleBuffered = true;
                 DefaultCellStyle.BackColor = Theme.Surface;
@@ -875,8 +901,8 @@ namespace KillAllBack
                 DefaultCellStyle.SelectionBackColor = Theme.Blend(Theme.Surface, Theme.Primary, 0.08);
                 DefaultCellStyle.SelectionForeColor = Theme.Text;
                 DefaultCellStyle.Font = Theme.GetFont(9.5F, FontStyle.Regular, false);
-                ColumnHeadersDefaultCellStyle.BackColor = Theme.Bg;
-                ColumnHeadersDefaultCellStyle.SelectionBackColor = Theme.Bg;
+                ColumnHeadersDefaultCellStyle.BackColor = Theme.Track;
+                ColumnHeadersDefaultCellStyle.SelectionBackColor = Theme.Track;
                 ColumnHeadersDefaultCellStyle.ForeColor = Theme.Muted;
                 ColumnHeadersDefaultCellStyle.Font = Theme.GetFont(9F, FontStyle.Regular, false);
             }

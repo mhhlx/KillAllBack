@@ -48,7 +48,8 @@ try {
         "/win32icon:$ico", '/win32manifest:assets\app.manifest', "/out:$exe",
         '/r:System.Windows.Forms.dll', '/r:System.Drawing.dll', '/r:System.Web.Extensions.dll',
         '/r:System.Management.dll', '/r:System.Runtime.Serialization.dll', '/r:Accessibility.dll',
-        'src\killall-back.cs', 'src\ui.cs', 'src\runtime.cs', 'src\keep-rules.cs', 'src\whitelist-ui.cs', 'src\cleanup.cs',
+        '/resource:assets\flow-bootlogo.png,flow-bootlogo.png', '/resource:assets\flow-corona.png,flow-corona.png', '/resource:assets\flow-drift.png,flow-drift.png', '/resource:assets\flow-orbit-art.png,flow-orbit-art.png', '/resource:assets\flow-water.png,flow-water.png',
+        'src\killall-back.cs', 'src\ui.cs', 'src\motion.cs', 'src\flow.cs', 'src\runtime.cs', 'src\keep-rules.cs', 'src\whitelist-ui.cs', 'src\cleanup.cs',
         $versionSource
     )
     & $csc @arguments

@@ -37,7 +37,7 @@ try {
     $source = Join-Path $stage 'source'
     $build = Join-Path $stage 'build'
     $portable = Join-Path $stage $name
-    $requiredSource = @('build.ps1', 'src', 'assets', 'tools/make-icon.cs', 'CHANGELOG.md', '快速开始.txt', 'keep.example.json', '预演和白名单.cmd')
+    $requiredSource = @('build.ps1', 'src', 'assets', 'tools/make-icon.cs', 'CHANGELOG.md', '快速开始.txt', 'keep.example.json', '预演和白名单.cmd', '动效预览.cmd')
     & git -C $repo archive --format=zip "--output=$sourceZip" $commit -- @requiredSource
     if ($LASTEXITCODE -ne 0) { throw 'Could not export the release source from Git.' }
 
@@ -51,6 +51,7 @@ try {
         '快速开始.txt' = $source
         'keep.example.json' = $source
         '预演和白名单.cmd' = $source
+        '动效预览.cmd' = $source
     }
     $manifest = @("version: $Version", "commit: $commit", '', 'SHA256  File')
     foreach ($file in $payload.Keys) {

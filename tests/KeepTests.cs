@@ -87,6 +87,7 @@ namespace KillerKeepTest
             ScopedRules();
             try { RuleStorage(); }
             catch (Exception ex) { fail++; Console.WriteLine("  FAIL [6] " + ex); }
+            HelperProtection();
             Identity();
             WorkingSetTrimOrder();
             CleanupBatchDispatch();
@@ -450,6 +451,9 @@ namespace KillerKeepTest
                 candidate.Path = @"C:\Other\not-this-program.exe";
                 CheckBool("映像路径不符时不信旧父 PID",
                     KillAllBack.Program.ReadVerifiedParent(candidate, parents) == 0);
+                candidate.Path = null;
+                CheckBool("计划缺少映像路径时不受理进程身份",
+                    KillAllBack.Program.ReadVerifiedParent(candidate, parents) == 0);
             }
         }
 
@@ -556,6 +560,33 @@ namespace KillerKeepTest
                 }
                 CheckBool("释放租约后，其他实例获得原目标", peer.TryClaim(new[] { first, child }));
             }
+        }
+
+        private static void HelperProtection()
+        {
+            var app = new KillAllBack.ProcInfo { Pid = 11, Name = "Codex", StartTicks = 100, KeepRuleMatch = "codex" };
+            var shell = new KillAllBack.ProcInfo { Pid = 12, Name = "CMD", StartTicks = 200 };
+            var child = new KillAllBack.ProcInfo { Pid = 13, Name = "conhost", StartTicks = 300 };
+            var parents = new Dictionary<int, int> { { 13, 12 }, { 12, 11 } };
+            var owners = new Dictionary<int, KillAllBack.ProcInfo> { { 12, shell }, { 11, app } };
+            Func<string> reason = () => KillAllBack.Program.HelperKeepReason(child, parents, owners);
+            CheckBool("用户白名单保留直接启动的 CMD", KillAllBack.Program.HelperKeepReason(shell, parents, owners) != null);
+            CheckBool("conhost 经 CMD 追溯到用户规则", (reason() ?? "").Contains("codex"));
+            child.Name = shell.Name = "msedgewebview2";
+            app.Name = "clash-verge";
+            app.KeepRuleMatch = @"dir=D:\Clash Verge";
+            CheckBool("多层 WebView2 继承目录规则", (reason() ?? "").Contains(app.KeepRuleMatch));
+            app.StartTicks = 250;
+            Check("父 PID 已复用时不继承", null, reason());
+            app.StartTicks = 0;
+            Check("父进程创建时间未知时不继承", null, reason());
+            app.StartTicks = 100;
+            shell.Name = "other";
+            Check("普通应用隔断辅助进程链", null, reason());
+            Check("普通应用不继承用户规则", null, KillAllBack.Program.HelperKeepReason(shell, parents, owners));
+            shell.Name = "msedgewebview2";
+            owners.Remove(11);
+            Check("其他应用的同名 WebView2 仍可清理", null, reason());
         }
 
         private static void Identity()

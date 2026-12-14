@@ -166,15 +166,14 @@ namespace KillAllBack
                 using (Process process = Process.GetProcessById(pid))
                 {
                     if (process.SessionId != session || process.MainWindowHandle != IntPtr.Zero) { return null; }
-                    var parent = new ProcInfo { Pid = pid, StartTicks = ProcessStartTicks(process) };
+                    var parent = new ProcInfo
+                    {
+                        Pid = pid, StartTicks = ProcessStartTicks(process), Path = ReadProcessImage(process, pid)
+                    };
                     IntPtr handle = OpenVerifiedProcess(parent, 0);
                     if (handle == IntPtr.Zero) { return null; }
-                    try
-                    {
-                        parent.Path = NativeIdentity.Image(handle);
-                        return string.IsNullOrEmpty(parent.Path) ? null : parent;
-                    }
-                    finally { CloseHandle(handle); }
+                    CloseHandle(handle);
+                    return parent;
                 }
             }
             catch (ArgumentException) { return null; }
@@ -254,7 +253,7 @@ namespace KillAllBack
                     });
                 ReadRelaunchSources(plan, sourceServices, background, session);
 
-                LivePhase(live, "正在复查仍在运行的清理目标…");
+                LivePhase(live, "正在复查仍在运行的清理目标…", true);
                 Func<int> reviewBudget = () => ReviewCleanupRemaining(remaining(), graceful.Count > 0);
                 List<ProcInfo> found = reviewBudget() > 0 ? FindCandidatesLite(reviewBudget) : plan;
                 phases.Mark("review_scan_done");
